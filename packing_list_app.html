@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>旅遊打包清單</title>
+    <!-- 載入 Tailwind CSS，讓我們可以輕鬆做出漂亮的介面 -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* 使用 Inter 字體讓文字更清晰 */
+        body { font-family: 'Inter', sans-serif; background-color: #f7f9fb; }
+        /* 為主要內容區塊設定陰影和圓角 */
+        .container-card { box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05); }
+    </style>
+</head>
+<body class="p-4 md:p-8 min-h-screen">
+
+    <div class="max-w-xl mx-auto container-card bg-white p-6 md:p-8 rounded-xl">
+        <h1 class="text-3xl font-bold text-gray-800 mb-6 text-center">
+            🌍 我的旅行打包清單
+        </h1>
+
+        <!-- 物品新增區塊 -->
+        <div class="flex flex-col md:flex-row gap-3 mb-6">
+            <input type="text" id="itemInput" placeholder="想打包什麼？例如：T恤、護照..."
+                   class="flex-grow p-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition duration-150" />
+            
+            <input type="number" id="qtyInput" value="1" min="1"
+                   class="w-full md:w-20 p-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 text-center transition duration-150" />
+            
+            <button onclick="addItem()"
+                    class="w-full md:w-auto px-6 py-3 bg-indigo-600 text-white font-semibold rounded-lg hover:bg-indigo-700 transition duration-200 shadow-md">
+                + 加入清單
+            </button>
+        </div>
+
+        <!-- 清單顯示區塊 -->
+        <div id="packingList" class="space-y-3">
+            <!-- 物品會在這裡顯示 -->
+            <div class="text-center text-gray-500 p-4 bg-indigo-50 rounded-lg" id="loadingMessage">
+                正在載入清單...
+            </div>
+        </div>
+
+        <!-- 錯誤或提示訊息 -->
+        <p id="message" class="mt-4 text-center text-sm font-medium text-red-500"></p>
+        
+        <!-- 用戶ID顯示 (方便多人協作或除錯) -->
+        <p class="mt-8 text-xs text-gray-400 text-center">
+            使用者 ID: <span id="userIdDisplay" class="font-mono">...</span>
+        </p>
+
+    </div>
+
+    <!-- Firebase 腳本 -->
+    <script type="module">
+        // 匯入 Firebase 需要的功能
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, onSnapshot, addDoc, updateDoc, deleteDoc, doc, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // 設定 Firebase 專用的變數 (這些會由系統自動提供)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        // 初始化 Firebase
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+        
+        // 由於我們在 Canvas 環境中運行，開啟除錯日誌
+        setLogLevel('Debug');
+
+        let currentUserId = null;
+        const listContainer = document.getElementById('packingList');
+        const userIdDisplay = document.getElementById('userIdDisplay');
+        const loadingMessage = document.getElementById('loadingMessage');
+
+        // 登入處理：確保使用者有 ID
+        async function setupAuthAndFirestore() {
+            try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+                
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        currentUserId = user.uid;
+                        userIdDisplay.textContent = currentUserId;
+                        console.log("Firebase 已登入, User ID:", currentUserId);
+                        // 登入完成後，開始監聽資料庫變動
+                        setupRealtimeListener(currentUserId);
+                    } else {
+                        console.error("無法取得使用者 ID");
+                        userIdDisplay.textContent = '無法取得';
+                    }
+                });
+
+            } catch (error) {
+                console.error("Firebase 登入失敗:", error);
+                document.getElementById('message').textContent = '資料庫連線失敗，請檢查設定。';
+            }
+        }
+
+        // 監聽資料庫的變動 (即時更新)
+        function setupRealtimeListener(userId) {
+            // 資料儲存路徑：/artifacts/{appId}/users/{userId}/packing_list
+            const listRef = collection(db, 'artifacts', appId, 'users', userId, 'packing_list');
+            
+            // onSnapshot 會在你新增、修改、刪除資料時，自動呼叫裡面的函數
+            onSnapshot(listRef, (snapshot) => {
+                loadingMessage.classList.add('hidden'); // 隱藏載入訊息
+                const items = [];
+                snapshot.forEach(doc => {
+                    // 將 Firestore 文件 ID (doc.id) 和資料 (doc.data()) 組合起來
+                    items.push({ id: doc.id, ...doc.data() });
+                });
+                // 排序：未打包的在前，已打包的在後，然後按名稱排序
+                items.sort((a, b) => {
+                    if (a.packed === b.packed) {
+                        return a.name.localeCompare(b.name, 'zh-TW'); // 按名稱排序
+                    }
+                    return a.packed ? 1 : -1; // 已打包的排在後面
+                });
+                renderList(items);
+            }, (error) => {
+                console.error("即時監聽失敗:", error);
+                document.getElementById('message').textContent = '清單載入錯誤。';
+            });
+        }
+
+        // 渲染清單到網頁上
+        function renderList(items) {
+            listContainer.innerHTML = ''; // 清空舊的清單內容
+            
+            if (items.length === 0) {
+                listContainer.innerHTML = `
+                    <div class="text-center text-gray-500 p-4 bg-green-50 rounded-lg border border-dashed border-green-200">
+                        清單是空的！開始新增物品吧！ 🎒
+                    </div>
+                `;
+                return;
+            }
+
+            items.forEach(item => {
+                const isPacked = item.packed;
+                const itemDiv = document.createElement('div');
+                itemDiv.className = `
+                    flex items-center justify-between p-4 rounded-lg transition duration-200
+                    ${isPacked ? 'bg-green-100 border-l-4 border-green-500 opacity-70 line-through' : 'bg-white border-l-4 border-indigo-500 shadow-sm hover:shadow-md'}
+                `;
+                itemDiv.innerHTML = `
+                    <div class="flex items-center flex-grow">
+                        <input type="checkbox" ${isPacked ? 'checked' : ''} 
+                               onclick="togglePacked('${item.id}', ${isPacked})"
+                               class="h-5 w-5 text-indigo-600 border-gray-300 rounded focus:ring-indigo-500 cursor-pointer">
+                        
+                        <span class="ml-4 text-gray-800 flex-grow break-words text-lg">
+                            ${item.name} 
+                            <span class="text-sm font-semibold ml-2 ${isPacked ? 'text-green-600' : 'text-indigo-600'}">
+                                (x${item.qty})
+                            </span>
+                        </span>
+                    </div>
+
+                    <button onclick="deleteItem('${item.id}')"
+                            class="ml-4 p-2 text-red-500 hover:text-red-700 rounded-full hover:bg-red-50 transition duration-150"
+                            title="刪除">
+                        <!-- 垃圾桶圖標 (SVG) -->
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3"></path>
+                        </svg>
+                    </button>
+                `;
+                listContainer.appendChild(itemDiv);
+            });
+        }
+
+        // 全域函式：新增物品
+        window.addItem = async function() {
+            const nameInput = document.getElementById('itemInput');
+            const qtyInput = document.getElementById('qtyInput');
+            const name = nameInput.value.trim();
+            const qty = parseInt(qtyInput.value, 10);
+
+            if (!name) {
+                document.getElementById('message').textContent = '請輸入物品名稱！';
+                return;
+            }
+            if (qty < 1 || isNaN(qty)) {
+                document.getElementById('message').textContent = '數量必須大於 0！';
+                return;
+            }
+
+            document.getElementById('message').textContent = '新增中...';
+
+            try {
+                const listRef = collection(db, 'artifacts', appId, 'users', currentUserId, 'packing_list');
+                await addDoc(listRef, {
+                    name: name,
+                    qty: qty,
+                    packed: false, // 預設為未打包
+                    createdAt: new Date().toISOString()
+                });
+                
+                nameInput.value = ''; // 清空輸入框
+                qtyInput.value = '1';
+                document.getElementById('message').textContent = '';
+            } catch (e) {
+                console.error("新增文件失敗:", e);
+                document.getElementById('message').textContent = '新增失敗，請稍後再試。';
+            }
+        }
+
+        // 全域函式：切換打包狀態
+        window.togglePacked = async function(itemId, currentPackedStatus) {
+            try {
+                // 指向要修改的單一文件
+                const itemRef = doc(db, 'artifacts', appId, 'users', currentUserId, 'packing_list', itemId);
+                await updateDoc(itemRef, {
+                    packed: !currentPackedStatus // 切換狀態
+                });
+            } catch (e) {
+                console.error("更新狀態失敗:", e);
+                document.getElementById('message').textContent = '更新狀態失敗。';
+            }
+        }
+
+        // 全域函式：刪除物品
+        window.deleteItem = async function(itemId) {
+             // 這裡我們不使用 alert 或 confirm，而是直接刪除，讓介面保持簡單
+            try {
+                const itemRef = doc(db, 'artifacts', appId, 'users', currentUserId, 'packing_list', itemId);
+                await deleteDoc(itemRef);
+            } catch (e) {
+                console.error("刪除文件失敗:", e);
+                document.getElementById('message').textContent = '刪除失敗。';
+            }
+        }
+
+        // App 啟動！
+        setupAuthAndFirestore();
+
+    </script>
+</body>
+</html>
